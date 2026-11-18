@@ -206,3 +206,33 @@ def test_slash_dates_are_read_day_first_and_the_report_shows_the_period(client, 
     assert parse_timestamp("11/05/2026 10:42", CASA).month == 5
     report = upload(client, world, HEADER.replace(",", ";") + "1;11/05/2026 10:42;Café;Chaud;1;25,00;paid\n").json()
     assert report["earliest"].startswith("2026-05-11T09:42") and report["latest"] == report["earliest"]
+
+
+# ------------------------------------------------------------------ v3.2 R5: active lines count, even unpaid
+@pytest.mark.parametrize("word", ["open", "Open", "unpaid", "active", "Ouvert", "actif", "non payé", "registered", "enregistré"])
+def test_active_unpaid_lines_are_accepted_as_active(word: str) -> None:
+    result = parse(HEADER + f"1,2026-11-05T10:00:00Z,Café,Chaud,1,25,{word}\n")
+    assert not result.errors and result.sales[0].status == "paid"  # "paid" means ACTIVE (R5)
+
+
+@pytest.mark.parametrize("word", ["deleted", "removed", "supprimé", "Annulé"])
+def test_deleted_lines_are_not_active_sales(word: str) -> None:
+    assert parse(HEADER + f"1,2026-11-05T10:00:00Z,Café,Chaud,1,25,{word}\n").sales[0].status == "voided"
+
+
+@pytest.mark.parametrize("word", ["pending", "partial", "maybe"])
+def test_ambiguous_status_words_are_rejected_not_guessed(word: str) -> None:
+    result = parse(HEADER + f"1,2026-11-05T10:00:00Z,Café,Chaud,1,25,{word}\n")
+    assert not result.sales and "unknown sale status" in result.errors[0].message
+
+
+def test_an_open_unpaid_line_creates_a_credit_end_to_end() -> None:
+    """Pay-after-serving: the line is entered when the order is taken and paid much later."""
+    from app.engine.credits import build_credits
+    from app.engine.types import SaleRecord
+
+    sale = parse(HEADER + "T-1,2026-11-05T10:00:00Z,Café,Chaud,2,25,open\n").sales[0]
+    credits = build_credits(
+        [SaleRecord(sale.site_id, sale.external_id, sale.timestamp, "coffee", sale.quantity, sale.unit_price, sale.status)]
+    )
+    assert len(credits) == 2

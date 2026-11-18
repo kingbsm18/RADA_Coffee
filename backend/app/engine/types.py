@@ -44,6 +44,9 @@ class SaleRecord:
 
     ``timestamp`` must be the original sale event time, not the import time.
     A paid line priced at Decimal("0") is valid and creates free-item credits.
+
+    ``status == "paid"`` means an ACTIVE line (v3.2 R5): it counts as declared even if the
+    customer has not paid yet (pay-after-serving). The value keeps its historical name.
     """
 
     site_id: str

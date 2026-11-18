@@ -1,131 +1,113 @@
-# Règles métier — source de vérité
+# Règles métier — vue d'implémentation
 
-Référence absolue du moteur de réconciliation (`backend/app/engine/`). Ne pas modifier une règle
-silencieusement : proposer le changement, attendre l'accord, puis mettre à jour ce fichier et les tests.
+> **Source normative : `docs/spec/RADA_COFFEE_Business_Rules_v3.2.pdf`** (draft pour validation). Ce fichier ne recopie pas
+> les règles : il dit où en est le code pour chacune, et tient le journal des décisions ouvertes.
+> Légende : ✅ implémenté et testé · 🟡 partiel · ❌ absent · 🔌 code écrit mais **non branché** (aucun appelant hors de `engine/`) · ❔ présent mais non vérifié ici.
 
-## Principe
+## 1. Numérotation : ancien code → v3.2
 
-RADA AI détecte les **articles servis jamais enregistrés dans la caisse (POS)**. La caméra observe la zone de
-remise, le POS fournit les ventes avec leur catégorie, le système compare **par catégorie** et chiffre l'écart
-en MAD. Il n'accuse jamais un employé : il signale un « écart à vérifier » avec des photos (jamais de vidéo).
+Les commentaires et tests écrits avant la v3.2 citent un ancien « R1–R13 ». À migrer (lot suivant).
 
-Hors périmètre : gestion de stock, surveillance des employés, reconnaissance faciale, identification du
-produit exact.
-
-## Règles R1 à R13
-
-- **R1.** Un seul sens : servi sans vente (CV > POS). Une vente sans article détecté est ignorée et ne crée
-  jamais de perte.
-- **R2.** Comparaison par catégorie, jamais par commande. L'écart de temps entre articles de catégories
-  différentes n'a aucune importance.
-- **R3.** Une vente POS payée crée un crédit par unité dans sa catégorie (avec son heure et son prix). Un
-  article offert saisi à 0 MAD crée aussi un crédit.
-- **R4.** Une détection = un événement unique par article (le tracking évite un événement par image).
-  Champs : `event_id`, heure, catégorie, `count`, confiance, `snapshot_ref`. Si `count = N`, elle représente
-  N unités.
-- **R5.** Deux fenêtres par catégorie et par site : `lookback` (une vente reste valable jusqu'à N minutes
-  AVANT l'article, soit le temps de préparation) et `grace` (on attend N minutes APRÈS l'article avant de
-  conclure).
-- **R6.** Rapprochement : chaque unité détectée prend le plus ancien crédit libre de sa catégorie dont
-  l'heure de VENTE est dans `[det.ts - lookback, det.ts + grace]`. Détections traitées de la plus ancienne à
-  la plus récente (résultat reproductible).
-- **R7.** Décision à l'échéance seulement : à l'instant de la détection, l'absence de vente ne veut rien
-  dire. La détection reste `pending` jusqu'à `det.ts + grace`. Sans crédit à ce moment : anomalie.
-- **R8.** Annulation ou remboursement après service : si la vente qui servait de crédit passe à `voided` ou
-  `refunded`, la détection liée redevient non rapprochée et devient une anomalie (subtype
-  `cancelled_after_service`).
-- **R9.** Détection sous le seuil de confiance du site : pas d'anomalie, état `low_confidence` (résumé
-  « à vérifier »), jamais comptée dans la perte.
-- **R10.** Perte estimée = quantité manquante × prix moyen pondéré de la catégorie (ventes payées des 30
-  derniers jours ; ventes à 0 MAD et annulées EXCLUES du calcul ; mis à jour chaque nuit). Fourchette =
-  quantité × prix min à quantité × prix max. Montant FIGÉ dans l'alerte à sa création.
-- **R11. Validation humaine facultative et gestion par exception.**
-  - La création d'une anomalie ne nécessite aucune intervention humaine. Une anomalie est enregistrée
-    automatiquement à l'expiration de `grace`.
-  - Son état initial est `anomaly`. Elle reste dans cet état tant qu'aucune décision humaine n'est prise.
-  - Le gérant n'est jamais obligé de confirmer ou de rejeter chaque anomalie.
-  - Le dashboard présente les anomalies regroupées par site, période, catégorie et niveau de priorité.
-  - Les notifications sont réservées aux écarts dépassant le seuil défini par R12. Une notification ne
-    nécessite pas d'accusé de réception pour que le moteur continue à fonctionner.
-  - Le gérant peut consulter les anomalies individuellement ou examiner un groupe d'anomalies avec les
-    photos contextuelles correspondantes.
-  - Une anomalie non examinée reste `anomaly` : elle n'est jamais automatiquement considérée comme
-    confirmée ou comme une fausse alerte.
-  - Deux indicateurs sont maintenus :
-    - Perte détectée : montant estimé des anomalies non résolues, avant validation humaine.
-    - Perte confirmée : montant des anomalies explicitement confirmées par le gérant.
-  - Les anomalies `false_alarm` sont exclues de la perte confirmée. Les anomalies `auto_resolved` sont
-    exclues du rapport officiel après recalcul R13.
-  - Toute décision humaine est horodatée et associée à l'utilisateur qui l'a prise.
-- **R12.** Niveau de bruit : mesuré en mode ombre par café ; les alertes fortes (notification) ne partent
-  que si l'écart dépasse nettement ce niveau. Toutes les anomalies restent enregistrées.
-- **R13.** Recalcul de fin de service : toute anomalie dont une vente correspondante existe finalement (vente
-  saisie tard ou synchronisée tard) passe en `auto_resolved` (jamais supprimée). Le rapport officiel est
-  celui d'après ce recalcul.
-
-## Précisions
-
-- Le rapprochement utilise l'**heure de la vente** (event time), jamais l'heure d'import. Un retard de
-  synchronisation de l'API est corrigé par R13.
-- Fenêtre bornée : le crédit doit être dans `[det.ts - lookback, det.ts + grace]`. Ne jamais utiliser `now`
-  comme borne haute sans la plafonner à `det.ts + grace`.
-- Un crédit n'est consommé qu'une fois. Un crédit jamais consommé est ignoré (aucune alerte, aucune perte).
-- Idempotence : relancer le moteur ne crée jamais deux alertes pour la même détection (clé unique par
-  détection).
-- Heures en UTC (`TIMESTAMPTZ`). Montants en `NUMERIC` / `Decimal`, jamais float. Moteur = fonctions pures qui
-  reçoivent `now` et les réglages en paramètres (jamais `datetime.now()` dedans).
-- Vocabulaire : « perte estimée », « écart à vérifier ». Jamais « vol », « fraude prouvée » ou
-  « perte exacte ».
-
-## États d'une détection
-
-`pending`, `matched`, `low_confidence`, `anomaly`, `confirmed`, `false_alarm`, `auto_resolved`.
-
-Correspondance avec l'implémentation : une anomalie non examinée est une alerte au statut `open` (la détection
-est à l'état `anomaly`) ; `confirmed` et `false_alarm` sont les seules décisions humaines possibles.
-
-## Valeurs de départ (à mesurer ensuite : percentile 95 du délai réel)
-
-| Catégorie | lookback | grace |
+| Ancien (code) | Sujet | v3.2 |
 |---|---|---|
-| coffee | 20-30 min | 10-15 min |
-| soft_drink | 10 min | 5-10 min |
+| R3 | un crédit par unité vendue | R5, R8.1 |
+| R5 | fenêtres lookback / grace | R8.2 |
+| R6, R7 | rapprochement, décision à l'échéance | R8, R9 |
+| R8 | annulation après service | R12.1 |
+| R9 | faible confiance | R15 |
+| R10 | perte estimée, montant figé | R19 |
+| R11 | validation humaine facultative | R1 (+ R32) |
+| R12 | niveau de bruit | R20 |
+| R13 | vente tardive, recalcul de fin de service | R11, R13 |
 
-Plafond absolu : 30 min (appliqué dans `engine/types.py`, `MAX_WINDOW`).
+## 2. Traçabilité règle par règle
 
-## Algorithme de référence
+Constat de départ : les modules `backend/app/engine/*` (credits, reconcile, cancellations, finalize, loss, pricing,
+noise_baseline, scheduler) sont purs et testés, mais **aucun code hors de `engine/` ne les appelle** : rien ne lit
+les détections et les ventes en base, n'enregistre les rapprochements ni ne crée les alertes automatiquement.
+`edge/` n'a aucun test dans le dépôt.
 
-```python
-def cycle(site, now):
-    for det in detections_pending(site):                 # oldest first
-        window_end = min(now, det.ts + grace[det.category])
-        credit = oldest_free_credit(site, det.category,
-                                    start=det.ts - lookback[det.category], end=window_end)
-        if credit:
-            link(det, credit)                            # matched
-        elif now >= det.ts + grace[det.category]:
-            if det.confidence >= threshold[site]:
-                create_anomaly(det, loss=estimated_loss(det.category))
-            else:
-                mark_low_confidence(det)
-        # else: still pending
+| Règle | Sujet | État | Où / écart |
+|---|---|---|---|
+| R1 | Rapprochement POS/CV automatique | 🔌 | `engine/reconcile.py` ; pas de cycle qui l'exécute ni qui crée les alertes |
+| R2 | Catégories canoniques | 🟡 | produit sans mapping ⇒ `category` nulle, aucun crédit, signalé à l'import ✅ ; catégories en texte libre (`coffee`, `soft_drink`), pas les 7 canoniques |
+| R3 | Composition → quantités attendues | ❌ | aucune table de formules |
+| R4 | Vocabulaire et statuts | 🟡 | vocabulaire respecté dans les docs ; états du code (`pending`, `matched`, `low_confidence`, `anomaly`, …) ≠ statuts v3.2 ; pas d'`AMBIGUOUS`, `DATA_INCOMPLETE`, anomalies typées |
+| R5 | Capture des lignes POS | 🟡 | import CSV idempotent ✅ ; le statut `paid` du code doit se lire « ligne **active**, même impayée » ; les statuts `open`/`unpaid` étaient rejetés (corrigé dans ce lot) |
+| R6.1 | Registre de connecteurs POS | 🟡 | `pos/registry.py`, adaptateur CSV, modèle `your_pos` ; configuration POS par client (identifiants, synchro, mapping de champs) ❌ |
+| R6.2 | Administration/validation des intégrations | ❌ | |
+| R6.3 | Santé de l'intégration POS | ❌ | seule la table `pos_import_batch` donne la dernière importation |
+| R7 | Synchronisation du catalogue POS | ❌ | |
+| R8.1 | Rapprochement par quantité | 🟡 | catégorie + quantité + établissement, une unité = une remise ✅ ; composition ❌ |
+| R8.2 | Fenêtres par catégorie et établissement | ✅ | `engine/types.py` (plafond 30 min), réglable par site ; valeurs par défaut compatibles avec la v3.2 |
+| R9 | Remise non enregistrée | 🟡 | décision à l'échéance du délai de grâce ✅ ; exceptions panne POS et hors-service ❌ |
+| R10 | Ligne POS sans remise | ❌ | |
+| R11 | Enregistrement tardif, résolution auto | 🔌 | `engine/finalize.py` ; pas de statut `LATE_POS_REGISTRATION`, délai maximal indéfini (P2) |
+| R12 | Annulations et remboursements | 🔌 | `engine/cancellations.py` ; anomalies typées ❌ |
+| R13 | Horaires, hors-service, fin de service | 🔌 | `engine/scheduler.py` ; configuration par établissement et options ❌ |
+| R14 | Détection par catégorie, comptage individuel | ❔ | `edge/` |
+| R15 | Seuil de confiance | ✅ | sous le seuil ⇒ `low_confidence`, jamais d'anomalie (v3.2 : `AMBIGUOUS`) |
+| R16 | Configuration CV par client | 🟡 | seuil et fenêtres par site (API) ✅ ; zones, suivi, caméras seulement dans `edge/config.yaml` |
+| R17–R18 | Registre, import, déploiement, rollback des modèles | 🟡 | tables `cv_model`, `site_model` seulement ; ni API, ni validation, ni statuts de déploiement |
+| R19.1 | Estimation financière | 🔌 | `engine/pricing.py`, `engine/loss.py` ; mode TTC/HT ❌ |
+| R19.2 | Montant figé | ✅ | `alert_service.create_alert` (idempotent) |
+| R19.3 | Décimaux exacts | ✅ | `NUMERIC`/`Decimal`, montants en chaînes dans l'API |
+| R20 | Bruit par établissement | 🔌 | `engine/noise_baseline.py` ; « tolérance » indéfinie (P6) |
+| R21 | Rapports et historique | 🟡 | quotidien, horaire, export CSV ✅ ; semaine/mois ❌ ; « lignes POS sans remise » ❌ |
+| R22.1 | Isolation multi-tenant | 🟡 | cloisonnement backend par organisation ✅ (404 sur les données d'un autre) ; pas de `tenant_id` ni d'isolation en base (RLS) ; stockage préfixé par site ✅ |
+| R22.2 | Indépendance opérationnelle | 🟡 | non testée (pas de files ni de limites par tenant) |
+| R23.1 | Compte client, provisioning | 🟡 | création de site par un admin ✅ ; création de tenant, invitation OWNER, suspension ❌ |
+| R23.2 | Plusieurs établissements | 🟡 | plusieurs sites par organisation ✅ ; menu par établissement ❌ |
+| R24.1 | Authentification | ✅ | mots de passe hachés, limitation des essais |
+| R24.2 | Rôles et permissions | 🟡 | `admin` / `manager` seulement ; SUPER_ADMIN, OWNER, STAFF et matrice (P8) ❌ |
+| R25 | SuperAdmin | ❌ | |
+| R26 | Abonnements | ❌ | |
+| R27 | Comportement piloté par la configuration | 🟡 | seuil, fenêtres, rétention, mapping, journalisés ✅ ; devise, horaires, politiques ❌ |
+| R28–R31 | Menus, import, permissions, historique | ❌ | seule la table de correspondance produit POS → catégorie existe |
+| R32 | Alertes automatiques | 🟡 | une alerte par anomalie ✅, WebSocket ✅ ; e-mail et autres canaux ❌ ; critères configurables ❌ |
+| R33.1 | Preuves et traçabilité | 🟡 | photos, historique des statuts ✅ ; événement POS associé et entrées du calcul financier ❌ (`credit_link` non alimentée) |
+| R33.2 | Journal d'audit | 🟡 | revues d'alertes, accès photos, réglages, mapping, sites, imports POS ✅ ; connexions, utilisateurs, menus, modèles CV ❌ |
+| R34.1 | Idempotence | ✅ | événements, ventes, alertes ; test de concurrence sur PostgreSQL ; événement invalide rejeté (pas d'état d'incertitude) |
+| R34.2 | UTC | ✅ | |
+| R35 | Sécurité et secrets | 🟡 | clés edge hachées, rotation, secrets par variables d'environnement ✅ ; chiffrement au repos ❌ |
+| R36.1–R36.2 | Découpage Cloud/Edge | 🟡 | événements et photos de l'edge vers l'API ✅ ; état de santé et synchronisation ❌ ; P1 ouvert |
+| R37 | Coupure Internet | ❔ | file d'attente dans `edge/transport` ; côté serveur, idempotence ✅ |
+| R38 | Supervision | ❌ | seulement `/health` et `/health/ready` |
+| R39 | Sauvegardes | ❌ | décrites dans `docs/deployment_modes.md`, non automatisées |
+| TD1–TD2 | Lightsail, Docker Compose | 🟡 | fichiers compose non testés (pas de Docker dans l'environnement de revue) |
+| TD3, TD5 | Redis, worker, reverse proxy | ❌ | |
+| TD4 | PostgreSQL | ✅ | migrations vérifiées (montée, dérive, descente) |
+| TD6 | Stockage S3 | 🟡 | non testé sur un vrai bucket |
+| TD7–TD9 | Sécurité d'infrastructure, supervision, environnements | 🟡 | aucun secret dans Git ✅ ; le reste relève de l'exploitation |
+| TD11 | Connecteurs POS | 🟡 | registre ✅ ; aucun connecteur de fournisseur réel |
 
-def on_cancellation(sale):                               # R8
-    for det in detections_linked_to(sale):
-        unlink(det)
-        create_anomaly(det, subtype="cancelled_after_service")
-```
+## 3. Journal des décisions (Partie C)
 
-## Questions ouvertes (à trancher avant de coder `reconcile.py` / `cancellations.py`)
+Aucun point n'est tranché dans le document v3.2 lui-même (P2, P3 et P5 sont partiellement validés : ✅ dans le PDF).
+La colonne « Proposition » est une **proposition de travail, non validée**. Quand un point est tranché : mettre le statut à
+« Décidé », la date et la personne, et mettre à jour le PDF.
 
-Ne sont PAS des règles décidées.
+| P | Statut | Proposition de travail |
+|---|---|---|
+| P1 | Ouvert | Rapprochement dans le Cloud ; l'edge n'envoie que des événements immuables et idempotents ; remises détectées pendant une panne POS ou Internet = `DATA_INCOMPLETE`, ré-évaluées ensuite ; retirer « événements de rapprochement POS » de R36.2 |
+| P2 | Partiel | Quatre délais : fenêtre de recherche, grâce, délai de service (R10), limite de résolution tardive (24 h) ; plafond 30 min pour les deux premiers |
+| P3 | Partiel | Statut final `UNRESOLVED_AT_CLOSE` ; horaires modifiés par le SuperAdmin seul |
+| P4 | Ouvert | `POS_NOT_HANDED_OVER` désactivé par défaut, sans valeur financière ni alerte immédiate ; annulation/remboursement enregistrés au montant de la ligne, dans le rapport, sans alerte immédiate |
+| P5 | Partiel | MAD et TTC par défaut |
+| P6 | Ouvert | Seules les anomalies ouvertes au-dessus du seuil de confiance alertent ; `AMBIGUOUS`, `DATA_INCOMPLETE`, `PENDING_RECONCILIATION` en rapport seulement |
+| P7 | Ouvert | Tableau de bord et e-mail vers l'OWNER ; MANAGER en option ; critères configurés par le SuperAdmin |
+| P8 | Ouvert | MFA pour SUPER_ADMIN et OWNER ; STAFF sans accès par défaut ; matrice rôle × ressource × action à écrire |
+| P9 | Ouvert | Menu copiable entre établissements (indépendant après copie), non partagé |
+| P10 | Ouvert | Suspension : l'edge continue et met en file, alertes en pause, lecture seule puis verrouillage après un délai |
+| P11 | Ouvert | Photos 30–90 jours, événements 13 mois ; conformité CNDP à valider avec un juriste |
+| P12 | Ouvert | Sauvegarde quotidienne, rétention 14–30 jours, RPO 24 h, RTO 4–8 h, test de restauration mensuel ; file edge ≥ 72 h |
+| P13 | Ouvert | R13 existe en v3.2 (horaires, fin de service) ; seule R40 manque |
 
-1. **R8 :** après annulation de la vente liée, la détection cherche-t-elle d'abord un autre crédit libre dans
-   sa fenêtre (re-rapprochement), ou devient-elle immédiatement anomalie `cancelled_after_service` ?
-2. **R4 / R6 :** si `count = 3` et seulement 2 crédits disponibles, la détection est-elle découpée en unités
-   (2 rapprochées + 1 anomalie) ou reste-t-elle un seul objet avec un état partiel ?
-3. **R11 : niveau de priorité.** Le dashboard doit regrouper par « niveau de priorité » mais aucune définition
-   n'existe. **Implémenté par défaut** : `haute` si l'alerte est forte (R12), sinon `normale` (champ `priority` de l'API).
-   Alternative : des paliers selon la perte estimée. À confirmer.
-4. **R11 : « perte détectée ».** Implémentation actuelle = anomalies `open` + `confirmed` (tout ce que le système a
-   signalé et que personne n'a rejeté ; `false_alarm` et `auto_resolved` exclus). Alternative : `open` seulement. À confirmer.
+## 4. Prochains lots (ordre proposé)
+
+1. **Fait dans ce lot** : spec dans le dépôt, traçabilité, acceptation des statuts de ligne POS actifs et impayés (R5).
+2. Catégories canoniques et valeurs par défaut v3.2 (R2, R8.2) — demande de décider le sort de `soft_drink` (boisson froide ou boisson emballée ?).
+3. Machine à états et anomalies typées (R4, R9–R12) — dépend de P1, P4, P6.
+4. Menu et compositions (R3, R28–R31).
+5. Cycle de rapprochement branché sur la base (R1, R11–R13, R19–R20, R32).
+6. Rôles, SuperAdmin, tenants, abonnements (R23–R26) — dépend de P8, P10.

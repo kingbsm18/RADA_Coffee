@@ -13,7 +13,7 @@ UTF-8 (BOM accepté), séparateur `,` ou `;` détecté, une ligne = **une ligne 
 | `pos_category` | non | utilisée pour le mapping |
 | `quantity` | oui | entier 1 à 100 |
 | `unit_price` | oui | 2 décimales max, `,` ou `.` ; `0` = article offert (crée quand même un crédit) |
-| `status` | non (défaut `paid`) | `paid`, `voided`, `refunded` (alias : annulé, remboursé, void, cancelled, refund…) |
+| `status` | non (défaut `paid`) | `paid` = ligne **active, même impayée** (R5 v3.2 : alias `active`, `open`, `unpaid`, `ouvert`, `non payé`…), `voided` (alias annulé, supprimé, deleted, cancelled…), `refunded`. Un mot ambigu (`pending`, `partial`) est rejeté, jamais deviné |
 
 - Les dates avec `/` sont lues **jour d'abord** (`11/05/2026` = 11 mai). Le rapport d'import renvoie la plus
   ancienne et la plus récente vente lues : **vérifiez-les** après chaque premier import.

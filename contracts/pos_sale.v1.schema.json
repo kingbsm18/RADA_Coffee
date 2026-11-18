@@ -56,7 +56,8 @@
         "paid",
         "voided",
         "refunded"
-      ]
+      ],
+      "description": "paid = ACTIVE line (v3.2 R5): counts as declared even if not paid yet; voided = cancelled/deleted; refunded"
     },
     "raw": {
       "type": "object",
